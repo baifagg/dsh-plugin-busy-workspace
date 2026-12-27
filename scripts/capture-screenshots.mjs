@@ -30,7 +30,7 @@
  * package, `playwright-core`, and the local dev-browser install. Set
  * `$CHROME_PATH` to pin a browser binary.
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -43,7 +43,6 @@ const PW_CANDIDATES = [
   process.env.PLAYWRIGHT_MODULE,
   'playwright',
   'playwright-core',
-  'file:///C:/Users/yangx/.npm-global/node_modules/dev-browser/node_modules/playwright/index.mjs',
 ].filter(Boolean);
 
 let chromium = null;
@@ -63,8 +62,7 @@ if (chromium === null) {
 const LAUNCH_CANDIDATES = [];
 if (process.env.CHROME_PATH) LAUNCH_CANDIDATES.push({ headless: true, executablePath: process.env.CHROME_PATH });
 LAUNCH_CANDIDATES.push({ headless: true });
-const bundledChrome = 'C:/Users/yangx/AppData/Local/ms-playwright/chromium-1243/chrome-win64/chrome.exe';
-if (existsSync(bundledChrome)) LAUNCH_CANDIDATES.push({ headless: true, executablePath: bundledChrome });
+LAUNCH_CANDIDATES.push({ headless: true, channel: 'chrome' });
 
 // ---------------------------------------------------------------- 抽取真实实现
 const src = readFileSync(join(repo, 'lib/client.js'), 'utf8');
@@ -109,7 +107,8 @@ const attrLines = [...src.matchAll(/const ([A-Z_]+_ATTR) = ("[^"]*");/g)]
 /** paint() 依赖的纯函数，按依赖顺序列出。 */
 const PAINT_DEPS = [
   'statusStateOf', 'ageOf', 'pendingWordOf', 'isSelected', 'subagentsOf',
-  'groupOf', 'groupIdentity', 'rowKey', 'assess', 'markOf', 'summarise', 'paint',
+  'groupOf', 'groupIdentity', 'rowKey', 'assess', 'markOf', 'summarise',
+  'retentionOf', 'memorySignature', 'paint',
 ];
 
 // ---------------------------------------------------------------- 演示场景
@@ -144,6 +143,11 @@ const GROUPS = [
   { name: 'Kjian 后台', rows: [
     // 这一行在这一轮里会被官方列表收起来，用来演示"收起后文件夹行仍然报状态"。
     { title: '刚完成的会话', dot: 'done', time: '刚刚' },
+  ] },
+  { name: '内部工具集', rows: [
+    // 这一组在最后一轮会被整个折叠起来（行从 DOM 卸载），用来演示
+    // "文件夹折叠后仍然保住徽标、竖条与置顶"。
+    { title: '折叠前的运行', dot: 'ongoing', time: '6分钟' },
   ] },
 ];
 
@@ -228,16 +232,23 @@ const overflowHtml = (groupName, n) => `
 
 const groupHtml = (g) => `
   <div class="_9lTDKa_groupSection">
-    <div class="hIlkoa_projectRow" data-row-key="workspace:${g.name}" role="treeitem" aria-expanded="true">
-      <span class="hIlkoa_slot"><svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M1.5 3.5A1.5 1.5 0 013 2h3l1.5 2H13a1.5 1.5 0 011.5 1.5v6A1.5 1.5 0 0113 13H3a1.5 1.5 0 01-1.5-1.5v-8z"/></svg></span>
-      <div class="hIlkoa_projectText"><span class="hIlkoa_title${REDACT_WORKSPACE_NAMES ? ' is-redacted' : ''}">${g.name}</span></div>
-    </div>
-    ${g.rows.map(rowHtml).join('')}
+    <span class="_root_bgejw_3">
+      <div class="hIlkoa_projectRow" data-row-key="workspace:${g.name}" role="treeitem" aria-expanded="true">
+        <span class="hIlkoa_slot hIlkoa_folder"><svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M1.5 3.5A1.5 1.5 0 013 2h3l1.5 2H13a1.5 1.5 0 011.5 1.5v6A1.5 1.5 0 0113 13H3a1.5 1.5 0 01-1.5-1.5v-8z"/></svg></span>
+        <span class="hIlkoa_projectText"><span class="hIlkoa_title${REDACT_WORKSPACE_NAMES ? ' is-redacted' : ''}">${g.name}</span></span>
+      </div>
+    </span>
+    ${g.rows.map((r) => `<span class="_root_bgejw_3">${rowHtml(r)}</span>`).join('')}
   </div>`;
 
 /**
  * 侧栏外壳的最小子集：只有这些是插件依赖的形状 —— 工作区组、会话行、行首
  * 状态点、标题、相对时间标签，以及它读色用的 token。
+ *
+ * 每行外面那层 `span._root_bgejw_3` 不是装饰：0.2.x 的列表把每一行都包进这个
+ * 绝对定位容器里（官方样式：position:relative; display:block），插件的文件夹
+ * 行样式曾经因为写死了"分组直系子行"的选择器而在这种结构里完全失效。fixture
+ * 照抄这层包裹，才可能让截图复现或证伪那个问题。
  */
 const shellCss = (theme) => `
 :root{color-scheme:${theme.scheme};${Object.entries(theme.tokens).map(([k, v]) => `${k}:${v}`).join(';')};
@@ -250,6 +261,7 @@ color:var(--dsw-alias-label-primary);-webkit-font-smoothing:antialiased;text-ren
 .rail{width:288px;background:${theme.surface};border:1px solid ${theme.border};border-radius:12px;
 padding:10px 6px 14px;box-shadow:${theme.shadow}}
 ._9lTDKa_list{padding:0 2px}
+._root_bgejw_3{position:relative;display:block}
 .hIlkoa_projectRow,.hIlkoa_sessionRow{border-radius:var(--dsw-radius-md);cursor:pointer;user-select:none;
 color:var(--dsw-alias-label-primary);align-items:center;gap:6px;display:flex;
 padding-inline-start:calc(8px + var(--dsh-workspace-indent,0px))}
@@ -298,6 +310,10 @@ ${attrLines}
 const settleWatch = new Map();
 const groupMemory = new Map();
 const KNOWN_STATES = new Set(${KNOWN_STATES});
+const MEMORY_SAVE_INTERVAL = 5000;
+let lastMemorySave = 0;
+let lastMemorySignature = "";
+const saveGroupMemory = () => {};
 const setAttr=(el,a,v)=>{ if(el.getAttribute(a)!==v) el.setAttribute(a,v); };
 const dropAttr=(el,a)=>{ if(el.hasAttribute(a)) el.removeAttribute(a); };
 ${PAINT_DEPS.map(grabFn).join('\n')}
@@ -324,10 +340,19 @@ paint(settings, memory);
 // 这个工作区有东西完成了。插件在这一遍必须靠记下的阶段继续把话说出来。
 const heldRow = [...document.querySelectorAll(SELECTOR.sessionRow)]
   .find((r)=>r.getAttribute('data-row-key')==='session:刚完成的会话');
-const heldGroup = heldRow.parentElement;
-heldRow.remove();
+const heldGroup = heldRow.closest(SELECTOR.group);
+heldRow.parentElement.remove();
 heldGroup.insertAdjacentHTML('beforeend',
   '<button type="button" class="hIlkoa_sessionOverflow" data-row-key="overflow:Kjian 后台" aria-expanded="false">展开其余 ${HELD_BEHIND['Kjian 后台']} 个会话</button>');
+paint(settings, memory);
+
+// 第四步：用户把整个文件夹折叠起来。官方 0.2.x 在折叠时会**卸载**组内的
+// 每一行，于是头部重新成为屏幕上唯一的一行 —— 图上要能看到它保留着那条
+// 竖条、那层色底和那个徽标，而不是像以前那样一fold就变回灰文件夹。
+const foldedGroup = [...document.querySelectorAll(SELECTOR.group)]
+  .find((g)=>g.querySelector(SELECTOR.projectRow+' '+SELECTOR.title).textContent.trim()==='内部工具集');
+for (const row of [...foldedGroup.querySelectorAll(SELECTOR.sessionRow)]) row.parentElement.remove();
+foldedGroup.querySelector(SELECTOR.projectRow).setAttribute('aria-expanded','false');
 paint(settings, memory);
 
 window.__report = {

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.0 — 2026-12-27
+
+- Support DSH 0.3 and 0.4 prereleases through top-level `engines.dsh` and matching npm peer branches.
+- Show failed unread results in red, keep them visible for the unread window and skip the success animation. Ignore unrelated plugin badges.
+- Register the settings endpoint through the authenticated web server and clean up pending paints on unload.
+- Protect recent results in folded and overflowing workspaces. Cover real DOM state changes in Chromium.
+
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
@@ -17,6 +24,44 @@ from the same tagged tree, so all three channels ship identical bytes.
 
 ## [Unreleased]
 
+### Changed
+
+- **The folder row is now one step deeper than the session rows it holds.** The
+  two layers answer different questions — the folder says which workspace is
+  active, the session row says which conversation is — and the folder is the
+  wayfinding layer, so scanning a column of folders the eye finds the active
+  workspace before it starts reading session names. Session rows keep the
+  baseline weights; the folder multiplies in the same colour family (145% fill,
+  135% ring, 92% title mix against the session baseline's 82%), and goes deeper
+  again when it is the only row left (held back or folded: 185% / 160% / 96%).
+  The multipliers live in `:root` beside the session weights, so retuning
+  `--bw-intensity` or `--bw-fill-alpha` carries through to both layers.
+
+### Fixed
+
+- **The folder row is now actually styled, and it keeps its marks when the folder
+  is folded.** Official 0.2.x wraps every row in an animated `span`
+  (`position:relative;display:block`), so the `group > direct-child row`
+  selectors the header styling was written against matched nothing: the header
+  received every `data-busy-*` attribute and none of the rules fired, which is
+  why the folder looked untouched next to a correctly highlighted session row.
+  The mark is now written on the header row itself (`data-busy-header`) and the
+  stylesheet keys off that attribute alone, so no wrapper the official renderer
+  introduces can silently disable the folder treatment again.
+- **Folding a workspace no longer drops its promotion, badge, tint or bar.** 0.2.x
+  unmounts every session row inside a folded folder, which left the plugin with
+  an empty group and nothing to summarise, so the folder lost its place in the
+  promoted band the moment it closed. The official `aria-expanded="false"` on
+  the header now counts as "the rows are out of sight" (like the overflow-held
+  case), and the remembered phase stands in until its own clock runs out.
+- **A remembered phase now survives a reload while the folder stays folded.** The
+  official renderer persists which folders are folded, so a reload could start
+  with the very workspaces that reported a completion already closed — and their
+  rows are never rendered, which left no evidence at all. The memory is mirrored
+  to `localStorage` under its own key, written immediately when the content
+  changes (and at most every five seconds otherwise), restored before the first
+  paint, and dropped as soon as a phase's retention window closes.
+
 ### Added
 
 - **A workspace header now stands in for rows the list is holding back.** The
@@ -32,9 +77,17 @@ from the same tagged tree, so all three channels ship identical bytes.
   there too the header is the only thing left on screen.
 - The folder glyph on a marked header now carries the phase colour, so the
   state survives a truncated or blurred name.
+- Each phase's remembered summary now expires on its own clock (`staleRunMinutes`
+  while running, `unreadHoldMinutes` for a completion, `seenHoldMinutes` once
+  acknowledged) instead of sharing the unread window for everything.
 
 ### Changed
 
+- **The screenshot fixture now reproduces the official row wrapper.** Every row in
+  the fixture sits inside the same `span._root_bgejw_3` container 0.2.x uses, so
+  the published images would go blank on the folder rows if that contract broke
+  again, and the dark image additionally shows a folded workspace whose last
+  phase is still being announced.
 - **The screenshots are now generated from the code they document.**
   `assets/screenshot-1.png` and `assets/screenshot-2.png` had not been re-taken
   since before the five attention phases shipped, so the project page was still

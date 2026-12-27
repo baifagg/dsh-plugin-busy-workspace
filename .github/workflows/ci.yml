@@ -60,10 +60,7 @@ jobs:
           if (dshPeer === undefined) fail("no @deepseek-ai/dsh peer: the harness would never gate this plugin");
           else ok(`harness gate declared: ${dshPeer[0]} ${dshPeer[1]}`);
 
-          const engines = pkg.dsh?.engines?.dsh;
-          if (engines !== undefined && dshPeer !== undefined && engines !== dshPeer[1]) {
-            fail("dsh.engines.dsh and the @deepseek-ai/dsh peer disagree — storefronts read the first, the harness reads the second");
-          } else if (engines !== undefined) ok("dsh.engines.dsh matches the peer range");
+          if (!pkg.engines?.dsh) fail("Missing top-level engines.dsh");
           '
 
       # The peer range must accept prerelease harness builds under BOTH evaluators:
@@ -76,11 +73,16 @@ jobs:
           import semver from "semver";
           const pkg = JSON.parse(readFileSync("package.json", "utf8"));
           const range = pkg.peerDependencies["@deepseek-ai/dsh"];
-          const supported = ["0.1.5-rc.1", "0.1.5-rc.3", "0.1.6-alpha.1", "0.1.7-alpha.2", "0.1.7-rc.2", "0.2.0-rc.2", "0.2.1-alpha.2"];
-          const refused = ["0.1.4-rc.1", "0.1.5-alpha.2", "0.3.0-rc.1"];
+          const supported = ["0.1.5-rc.1", "0.1.5-rc.3", "0.1.6-alpha.1", "0.1.7-alpha.2", "0.1.7-rc.2", "0.2.0-rc.2", "0.2.1-alpha.2", "0.2.2-rc.5", "0.3.0-rc.5", "0.4.0-rc.1"];
+          const refused = ["0.1.4-rc.1", "0.1.5-alpha.2", "0.5.0-rc.1", "0.5.0"];
           let bad = 0;
           for (const v of supported) if (!semver.satisfies(v, range)) { console.error(`✗ ${v} should be supported but is not`); bad++; }
           for (const v of refused) if (semver.satisfies(v, range)) { console.error(`✗ ${v} should be refused but is not`); bad++; }
+          for (const v of [...supported, ...refused]) {
+            if (semver.satisfies(v, pkg.engines.dsh, { includePrerelease: true }) !== supported.includes(v)) {
+              console.error(`✗ engines.dsh has the wrong result for ${v}`); bad++;
+            }
+          }
           if (bad > 0) process.exit(1);
           console.log(`✓ range accepts ${supported.length} supported versions and refuses ${refused.length} others, under a plain semver evaluator too`);
           '

@@ -10,7 +10,9 @@
  *
  * Run with `node test/run.mjs`.
  */
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import assert from "node:assert/strict";
@@ -106,6 +108,23 @@ check("every numeric default has a declared range", () => {
   }
 });
 
+check("settings follow an authenticated server's lifecycle", () => {
+  let mount, route, dispose, removed = false;
+  host.apply({
+    inject(names, callback) { assert.deepEqual(names, ["webServer"]); mount = callback; },
+  });
+  mount({
+    webServer: { register(value) { route = value; return () => { removed = true; }; } },
+    effect(callback) { dispose = callback(); },
+  });
+  assert.equal(route.path, host.API_PATH_SETTINGS);
+  assert.equal(route.kind, "exact");
+  assert.equal(route.auth, "required");
+  assert.equal(typeof route.handler, "function");
+  dispose();
+  assert.ok(removed);
+});
+
 console.log("client: module contract");
 
 check("declares the official loader entry", () => {
@@ -138,7 +157,7 @@ check("the status attribute is matched, not the hashed class", () => {
   // data-state is the primitive's own contract. It is additionally required to
   // be the primitive's own node (aria-hidden) and to carry a known session
   // value, because a row's leading cell can also hold another plugin's seat.
-  assert.match(clientSource, /statusDot: '\[data-state\]\[aria-hidden="true"\]'/);
+  assert.match(clientSource, /statusDot: ':scope > \[class\*="_slot"\] > \[data-state\]\[aria-hidden="true"\]'/);
   assert.match(clientSource, /KNOWN_STATES\.has\(state\)/);
 });
 
@@ -165,22 +184,19 @@ check("the list container is reached as the group's parent, not by role", () => 
   assert.match(clientSource, /\[data-busy-list="true"\] > \[data-busy-rank="4"\]/);
 });
 
-check("the session state set is the official ongoing/warning/done/idle", () => {
-  // Read from the Harness's own sessionStatuses/sessionNode derivation. `error`
-  // belongs to the install wizard and never appears on a session row.
-  assert.match(clientSource, /KNOWN_STATES = new Set\(\["ongoing", "warning", "done", "idle"\]\)/);
-  for (const state of ['"warning"', '"ongoing"', '"done"']) {
+check("the session state set includes failed unread results from DSH 0.3/0.4", () => {
+  for (const state of ['"warning"', '"ongoing"', '"done"', '"error"']) {
     assert.ok(clientSource.includes(`=== ${state}`), `expected a branch for ${state}`);
   }
-  assert.ok(!/=== "error"/.test(clientSource), "error is not a session-row state");
 });
 
 check("selection is read from the accessibility contract", () => {
   assert.match(clientSource, /row\.getAttribute\("aria-selected"\) === "true"/);
   assert.ok(
-    clientSource.includes('attributeFilter: ["data-state", "class", "aria-selected"]'),
-    "a selection change must trigger a repaint",
+    clientSource.includes('attributeFilter: ["data-state", "class", "aria-selected", "aria-expanded"]'),
+    "a selection or collapse change must trigger a repaint",
   );
+  assert.match(clientSource, /characterData:\s*true/);
 });
 
 console.log("client: attention model (the behaviour this plugin exists for)");
@@ -312,10 +328,16 @@ check("the displayed age is parsed in both shipped locales", () => {
     ["11d", 11 * 24 * 60 * MINUTE],
     ["3mo", 3 * 30 * 24 * 60 * MINUTE],
     ["2y", 2 * 365 * 24 * 60 * MINUTE],
+    ["agora", 0], ["今", 0], ["только что", 0], ["maintenant", 0], ["jetzt", 0], ["ahora", 0],
+    ["4 мин", 4 * MINUTE], ["8時間", 8 * 60 * MINUTE], ["2 дн.", 2 * 24 * 60 * MINUTE],
+    ["2 mês", 60 * 24 * 60 * MINUTE], ["1 г.", 365 * 24 * 60 * MINUTE],
   ];
   for (const [label, expected] of cases) {
     assert.equal(sandbox.ageOf(makeRow({ dot: "done", time: label })), expected, `age of "${label}"`);
   }
+  const pt = makeRow({ dot: "done", time: "2s" });
+  pt.ownerDocument = { documentElement: { lang: "pt-BR" } };
+  assert.equal(sandbox.ageOf(pt), 2 * 365 * 24 * 60 * MINUTE);
 });
 
 check("a pending-interaction label is not mistaken for an age", () => {
@@ -401,6 +423,54 @@ check("THE FIX: opening a finished session does not drop it out of the band", ()
   assert.equal(opened.active, true, "reading a result must not lose its place in the list");
   assert.equal(opened.mark, "seen");
   assert.equal(opened.rank, 1);
+});
+
+check("a currently selected running session finishing directly to idle enters seen", () => {
+  const row = makeRow({ dot: "ongoing", time: "1分钟", key: "session:sel-finish", selected: true });
+  const memory = new Map();
+  let now = 1_500_000;
+
+  const running = assess(row, now, memory);
+  assert.equal(running.phase, "running");
+  assert.equal(running.active, true);
+
+  // Selected session finishes directly to idle (no unread dot).
+  row.dot = "idle";
+  now += MINUTE;
+  const finished = assess(row, now, memory);
+  assert.equal(finished.phase, "seen");
+  assert.equal(finished.active, true);
+  assert.equal(finished.rank, 1);
+
+  // Move selection elsewhere: dwells for seenHoldMinutes, then releases.
+  row.selected = false;
+  now += MINUTE;
+  assert.equal(assess(row, now, memory).active, true);
+  now += 16 * MINUTE;
+  assert.equal(assess(row, now, memory).active, false);
+});
+
+check("zero retention windows immediately turn off unread and unselected seen rows", () => {
+  const zeroSettings = { ...SETTINGS, unreadHoldMinutes: 0, seenHoldMinutes: 0 };
+  const row = makeRow({ dot: "done", time: "刚刚", key: "session:zero" });
+  const memory = new Map();
+  const t0 = 1_800_000;
+  const unread = assess(row, t0, memory, zeroSettings);
+  assert.equal(unread.phase, "unread");
+  assert.equal(unread.active, false);
+
+  row.dot = "idle";
+  row.selected = false;
+  const seen = assess(row, t0 + 1000, memory, zeroSettings);
+  assert.equal(seen.phase, "seen");
+  assert.equal(seen.active, false);
+});
+
+check("pendingWordOf rejects relative times and keeps actual pending words", () => {
+  assert.equal(sandbox.pendingWordOf(makeRow({ dot: "warning", time: "2分钟" })), null);
+  assert.equal(sandbox.pendingWordOf(makeRow({ dot: "warning", time: "5s" })), null);
+  assert.equal(sandbox.pendingWordOf(makeRow({ dot: "warning", time: "待审批" })), "待审批");
+  assert.equal(sandbox.pendingWordOf(makeRow({ dot: "warning", time: "Plan review" })), "Plan review");
 });
 
 check("a row being read stays promoted however long the user reads", () => {
@@ -518,20 +588,58 @@ check("a workspace holding rows back keeps the phase it reported", () => {
   assert.match(clientSource, /control\.getAttribute\("aria-expanded"\) !== "false"/);
   assert.match(clientSource, /const holder = control\.closest\(SELECTOR\.group\)/);
 
+  // A folded workspace unmounts its rows instead of holding them back, so the
+  // header's own official aria-expanded is the second way rows leave the screen.
+  assert.match(clientSource, /const isCollapsed = header !== null && header\.getAttribute\("aria-expanded"\) === "false"/);
+  assert.match(clientSource, /const rowsHidden = isHeld \|\| isCollapsed/);
+  assert.match(clientSource, /else if \(rowsHidden && identity !== null\)/);
+
   // The remembered phase is written whenever a group does report one...
-  assert.match(clientSource, /if \(identity !== null\) groupMemory\.set\(identity, \{ summary, at: now \}\)/);
-  // ...reused only while rows are actually held back...
-  assert.match(clientSource, /else if \(isHeld && identity !== null\)/);
-  // ...and bounded by the same clock an unread completion is held for, so a
-  // remembered phase can never outlive the thing it reports.
-  assert.match(clientSource, /now - remembered\.at <= unreadMs/);
-  assert.match(clientSource, /const unreadMs = settings\.unreadHoldMinutes \* 60 \* 1000;/);
+  assert.match(clientSource, /if \(identity !== null\) \{[\s\S]*?groupMemory\.set\(identity, \{ summary: nextSummary, sourceKeys: nextSourceKeys, at: nextAt \}\)/);
+  // ...and immediately cleared when expanded without overflow, or when held/visible sources are all in DOM!
+  assert.match(clientSource, /else if \(!rowsHidden\) \{[\s\S]*?groupMemory\.delete\(identity\)/);
+  assert.match(clientSource, /if \(!withinWindow \|\| invalidHeldRunning \|\| allSourcesStillVisible\)/);
+  // ...reused only while rows are actually out of sight, on that phase's own
+  // clock, so a remembered phase can never outlive the thing it reports.
+  assert.match(clientSource, /retentionOf\(remembered\.summary\.phase, settings\)/);
+  assert.match(clientSource, /function retentionOf\(phase, settings\)/);
+  assert.match(clientSource, /settings\.staleRunMinutes \* 60 \* 1000/);
+  assert.match(clientSource, /settings\.seenHoldMinutes \* 60 \* 1000/);
   // A workspace that is gone takes its memory with it.
   assert.match(clientSource, /if \(!liveGroups\.has\(key\)\) groupMemory\.delete\(key\)/);
 
   // The held fact itself has to reach the DOM, or CSS cannot react to it.
   assert.match(clientSource, /const HELD_ATTR = "data-busy-held"/);
   assert.match(clientSource, /setAttr\(group, HELD_ATTR, isHeld \? "true" : "false"\)/);
+  assert.match(clientSource, /setAttr\(header, HELD_ATTR, isHeld \? "true" : "false"\)/);
+});
+
+check("a remembered phase survives a reload while its folder stays folded", () => {
+  // A reload starts with the folders the user folded still folded, and their
+  // rows are never rendered — the saved copy is the only evidence left.
+  assert.match(clientSource, /const MEMORY_STORE = "dsh-plugin-busy-workspace\/group-memory"/);
+  assert.match(clientSource, /function loadGroupMemory\(\)/);
+  assert.match(clientSource, /function saveGroupMemory\(map\)/);
+  assert.match(clientSource, /loadGroupMemory\(\)[\s\S]*?groupMemory\.set\(identity, remembered\)/);
+  assert.match(clientSource, /saveGroupMemory\(groupMemory\)/);
+  // A mark that appears and vanishes between two throttle ticks must still be
+  // written: the content is compared, not the clock alone.
+  assert.match(clientSource, /function memorySignature\(map\)/);
+  assert.match(clientSource, /if \(signature !== lastMemorySignature \|\| now - lastMemorySave >= MEMORY_SAVE_INTERVAL\)/);
+  // A reload's first pass may see no groups at all, so pruning waits for one.
+  assert.match(clientSource, /if \(groups\.length > 0\) \{[\s\S]*?groupMemory\.delete\(key\)/);
+  // The store is bounded and defensive: a hand-edited entry cannot promote
+  // something the attention model never produced.
+  assert.match(clientSource, /MEMORY_MAX_ENTRIES/);
+  assert.match(clientSource, /Object\.hasOwn\(PHASE, summary\.phase\)/);
+  assert.match(clientSource, /typeof summary\.count !== "number"/);
+  // A stored phase whose window has closed is dropped before it is re-saved.
+  assert.match(
+    clientSource,
+    /now - remembered\.at > retentionOf\(remembered\.summary\.phase, settings\)\) groupMemory\.delete\(key\)/,
+  );
+  // Losing storage is not losing the plugin.
+  assert.match(clientSource, /window\.localStorage\?\.setItem/);
 });
 
 console.log("client: styling contract");
@@ -596,26 +704,102 @@ check("a header badge names the state in words", () => {
   assert.match(clientSource, /unread: \{ mark: "unread", rank: 2, label: "已完成" \}/);
 });
 
-check("a header raises itself to the rows' weight when those rows are held back", () => {
+check("the folder row is deeper than the session rows it contains", () => {
   const css = clientSource.match(/const CSS = `([\s\S]*?)`;/)[1];
-  // Only a workspace that is both marked and holding rows back is raised: the
-  // header is a summary everywhere else, and two equally loud signals for one
-  // fact read as clutter.
-  assert.match(css, /\[class\*="_groupSection"\]\[data-busy-workspace="true"\]\[data-busy-held="true"\]/);
-  const held = [...css.matchAll(/\[data-busy-held="true"\][^{]*\{([^}]*)\}/g)];
-  assert.ok(held.length >= 2, `expected both a fill and a bar rule, found ${held.length}`);
-  const fill = held[0][1];
-  // ...at exactly the weights a marked session row uses.
-  assert.match(fill, /var\(--bw-fill-alpha\) \* 100%/);
-  assert.match(fill, /var\(--bw-ring-alpha\) \* 100%/);
-  assert.match(held[1][1], /height: 26px/);
-  // A collapsed sub-workspace is the other way the rows leave the screen, and
-  // the official treeitem already says so.
-  assert.match(css, /:has\(> \[class\*="_projectRow"\]\[aria-expanded="false"\]\)/);
+
+  // The header is the wayfinding layer: at a glance the active workspace should
+  // be findable before the reader starts parsing individual sessions. It
+  // therefore multiplies on top of the session weights rather than sitting
+  // below them.
+  const readVar = (name) => {
+    const match = css.match(new RegExp(`--${name}:\\s*([\\d.]+)%`));
+    assert.ok(match !== null, `expected --${name} to be a percentage`);
+    return Number(match[1]);
+  };
+
+  const headerFill = readVar("bw-header-fill");
+  const headerRing = readVar("bw-header-ring");
+  const headerTitle = readVar("bw-header-title-mix");
+  const strongFill = readVar("bw-header-fill-strong");
+  const strongRing = readVar("bw-header-ring-strong");
+  const strongTitle = readVar("bw-header-title-mix-strong");
+
+  assert.ok(headerFill > 100, `a folder's fill (${headerFill}%) must exceed a session row's 100%`);
+  assert.ok(headerRing > 100, `a folder's ring (${headerRing}%) must exceed a session row's 100%`);
+  assert.ok(headerTitle > 82, `a folder's title mix (${headerTitle}%) must be deeper than the session baseline (82%)`);
+  // Folded or holding rows back, the folder is the only row left: deeper still.
+  assert.ok(strongFill > headerFill, `the held/folded fill (${strongFill}%) must exceed the expanded folder's (${headerFill}%)`);
+  assert.ok(strongRing > headerRing, `the held/folded ring (${strongRing}%) must exceed the expanded folder's (${headerRing}%)`);
+  assert.ok(strongTitle > headerTitle, `the held/folded title (${strongTitle}%) must deepen further`);
+
+  // ...and the rules must actually consume those multipliers.
+  const baseHeader = css.split('[class*="_projectRow"][data-busy-header="true"] {')[1].split("}")[0];
+  assert.match(baseHeader, /var\(--bw-fill-alpha\) \* var\(--bw-header-fill\) \* var\(--bw-fade\)/);
+  assert.match(baseHeader, /var\(--bw-ring-alpha\) \* var\(--bw-header-ring\) \* var\(--bw-fade\)/);
+  assert.match(css, /\[class\*="_projectRow"\]\[data-busy-header="true"\] \[class\*="_projectText"\]\s*\{[\s\S]*?var\(--bw-tone\) var\(--bw-header-title-mix\)/);
+
+  // Session rows keep the baseline, so the two layers cannot drift together.
+  const sessionRule = css.split('[class*="_sessionRow"][data-busy-session] {')[1].split("}")[0];
+  assert.match(sessionRule, /var\(--bw-fill-alpha\) \* 100% \* var\(--bw-fade\)/);
+  assert.match(sessionRule, /var\(--bw-ring-alpha\) \* 100% \* var\(--bw-fade\)/);
 
   // The folder glyph is the one non-text shape on the header, so it carries the
-  // family colour whether or not anything is collapsed.
-  assert.match(css, /\[data-busy-workspace="true"\]\s*\n?\s*> \[class\*="_projectRow"\] \[class\*="_folder"\]/);
+  // full family colour whether or not anything is collapsed — deeper than the
+  // mixed title of the row next to it by construction.
+  assert.match(css, /\[data-busy-header="true"\] \[class\*="_folder"\]\s*\{\s*color: var\(--bw-tone\)/);
+});
+
+check("a header raises itself further when its rows are held back or folded", () => {
+  const css = clientSource.match(/const CSS = `([\s\S]*?)`;/)[1];
+  // A workspace whose list is holding rows back is raised above its expanded
+  // state: the header is no longer standing in front of anything visible.
+  assert.match(css, /\[class\*="_projectRow"\]\[data-busy-header="true"\]\[data-busy-held="true"\]/);
+  const held = [...css.matchAll(/\[data-busy-header="true"\]\[data-busy-held="true"\][^{]*\{([^}]*)\}/g)];
+  assert.ok(held.length >= 3, `expected fill, label and bar rules, found ${held.length}`);
+  const fill = held[0][1];
+  // ...at the strong weights, in the same colour family.
+  assert.match(fill, /var\(--bw-fill-alpha\) \* var\(--bw-header-fill-strong\) \* var\(--bw-fade\)/);
+  assert.match(fill, /var\(--bw-ring-alpha\) \* var\(--bw-header-ring-strong\)/);
+  const barRule = held.map(([, body]) => body).find((body) => body.includes("height: 26px"));
+  assert.ok(barRule !== undefined, "expected the collapsed header bar to grow to 26px");
+  // A folded folder takes every row off screen too, and the official treeitem
+  // already says so on the header itself.
+  assert.match(css, /\[class\*="_projectRow"\]\[data-busy-header="true"\]\[aria-expanded="false"\]/);
+  // The label deepens with the surface, rather than staying at the expanded mix.
+  assert.match(
+    css,
+    /\[data-busy-held="true"\] \[class\*="_projectText"\]/,
+  );
+  assert.match(css, /var\(--bw-header-title-mix-strong\)/);
+});
+
+check("the folder mark is written on the header row, not reached through the group", () => {
+  // Official 0.2.x renders every row inside an animated span wrapper. Every
+  // header rule keyed on `group > row` matched nothing there, which is exactly
+  // the reported "the folder was never styled". The mark therefore lives on the
+  // row the plugin can find, and CSS hangs off that attribute alone.
+  assert.match(clientSource, /const HEADER_ATTR = "data-busy-header"/);
+  assert.match(clientSource, /setAttr\(header, HEADER_ATTR, highlightHeader \? "true" : "false"\)/);
+
+  const css = clientSource.match(/const CSS = `([\s\S]*?)`;/)[1];
+  const headerRules = [...css.matchAll(/\[data-busy-header="true"\][^{]*\{/g)];
+  assert.ok(headerRules.length >= 6, `expected the whole header family, found ${headerRules.length}`);
+  // Nothing may depend on the header being a direct child of the group again:
+  // that relationship is precisely what 0.2.x changed.
+  const headerBlocks = css
+    .split(/(?=\[)/)
+    .filter((block) => block.includes('data-busy-header="true"'));
+  assert.ok(headerBlocks.length > 0, "expected header rules");
+  for (const block of headerBlocks) {
+    assert.ok(
+      !/>\s*\[class\*="_projectRow"\]/.test(block),
+      `a header rule still assumes a direct child relationship: ${block.slice(0, 80)}`,
+    );
+    assert.ok(
+      !/:has\(/.test(block),
+      `a header rule depends on :has(), which needs the same fragile relationship: ${block.slice(0, 80)}`,
+    );
+  }
 });
 
 check("the badge counts the phase it names, not every phase combined", () => {
@@ -787,6 +971,87 @@ check("a settings fetch failure cannot break the host UI", () => {
 check("a paint failure is contained", () => {
   assert.match(clientSource, /catch \{\s*\/\/ A paint failure must never break the host UI/);
 });
+
+console.log("host: HTTP settings route integration");
+
+const tempHome = mkdtempSync(join(tmpdir(), "dsh-bw-host-test-"));
+const prevHome = process.env.DSH_HOME;
+process.env.DSH_HOME = tempHome;
+try {
+  let routeHandler = null;
+  let disposed = false;
+  const fakeCtx = {
+    logger: { info() {}, warn() {} },
+    get(name) {
+      if (name !== "webServer") return undefined;
+      return {
+        route(path, handler) {
+          assert.equal(path, host.API_PATH_SETTINGS);
+          routeHandler = handler;
+          return () => {
+            disposed = true;
+          };
+        },
+      };
+    },
+    effect(fn) {
+      return fn();
+    },
+  };
+  host.apply(fakeCtx);
+  assert.ok(typeof routeHandler === "function", "settings route should mount");
+
+  const server = createServer((req, res) => {
+    void routeHandler(req, res);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}${host.API_PATH_SETTINGS}`;
+
+  try {
+    const r1 = await fetch(baseUrl);
+    const j1 = await r1.json();
+    assert.equal(r1.status, 200);
+    assert.equal(j1.ok, true);
+    assert.deepEqual(j1.settings, host.DEFAULT_SETTINGS);
+    passed += 1;
+    console.log("  ok   GET returns defaults when file is absent");
+
+    const r2 = await fetch(baseUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ intensity: 99, highlightBusyWorkspaceHeaders: false, unknownField: 123 }),
+    });
+    const j2 = await r2.json();
+    assert.equal(r2.status, 200);
+    assert.equal(j2.settings.intensity, 1);
+    assert.equal(j2.settings.highlightBusyWorkspaceHeaders, false);
+    assert.equal(Object.hasOwn(j2.settings, "unknownField"), false);
+    passed += 1;
+    console.log("  ok   POST clamps, persists, and strips unknown fields");
+
+    const r3 = await fetch(baseUrl);
+    const j3 = await r3.json();
+    assert.equal(j3.settings.intensity, 1);
+    assert.equal(j3.settings.highlightBusyWorkspaceHeaders, false);
+    passed += 1;
+    console.log("  ok   subsequent GET reads persisted settings from disk");
+
+    const r4 = await fetch(baseUrl, { method: "DELETE" });
+    assert.equal(r4.status, 405);
+    passed += 1;
+    console.log("  ok   unsupported HTTP method returns 405");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+} catch (error) {
+  failed += 1;
+  console.log(`  FAIL host HTTP route integration: ${error.message}`);
+} finally {
+  if (prevHome === undefined) delete process.env.DSH_HOME;
+  else process.env.DSH_HOME = prevHome;
+  rmSync(tempHome, { recursive: true, force: true });
+}
 
 console.log("");
 console.log(`${passed} passed, ${failed} failed`);
